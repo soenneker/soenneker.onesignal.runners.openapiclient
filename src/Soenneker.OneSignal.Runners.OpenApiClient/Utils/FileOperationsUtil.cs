@@ -7,6 +7,7 @@ using Soenneker.Utils.Dotnet.Abstract;
 using Soenneker.Utils.Environment;
 using Soenneker.Utils.Process.Abstract;
 using System;
+using System.Buffers;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -25,6 +26,11 @@ namespace Soenneker.OneSignal.Runners.OpenApiClient.Utils;
 ///<inheritdoc cref="IFileOperationsUtil"/>
 public sealed class FileOperationsUtil : IFileOperationsUtil
 {
+    private static readonly Action<ILogger, string, Exception?> _fileDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted file: {FilePath}");
+    private static readonly Action<ILogger, string, Exception?> _directoryDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted empty directory: {DirectoryPath}");
+
     private readonly ILogger<FileOperationsUtil> _logger;
     private readonly IConfiguration _configuration;
     private readonly IGitUtil _gitUtil;
@@ -87,9 +93,9 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         await DeleteAllExceptCsproj(srcDirectory, cancellationToken);
 
         await _kiotaUtil.Generate(fixedFilePath, "OneSignalOpenApiClient", Constants.Library, gitDirectory, cancellationToken).NoSync();
-        await _openApiFixer.SanitizeGeneratedEnumMembers(Path.Combine(gitDirectory, "src", Constants.Library), cancellationToken).NoSync();
+        await _openApiFixer.SanitizeGeneratedEnumMembers(srcDirectory, cancellationToken).NoSync();
 
-        await BuildAndPush(gitDirectory, cancellationToken).NoSync();
+        await BuildAndPush(gitDirectory, srcDirectory, cancellationToken).NoSync();
     }
 
     public async ValueTask DeleteAllExceptCsproj(string directoryPath, CancellationToken cancellationToken = default)
@@ -111,8 +117,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     try
                     {
                         await _fileUtil.Delete(file, ignoreMissing: true, log: false, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted file: {FilePath}", file);
+                        _fileDeleted(_logger, file, null);
                     }
                     catch (Exception ex)
                     {
@@ -133,8 +138,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     if (!System.IO.Directory.EnumerateFileSystemEntries(dir).Any())
                     {
                         await _directoryUtil.Delete(dir, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted empty directory: {DirectoryPath}", dir);
+                        _directoryDeleted(_logger, dir, null);
                     }
                 }
                 catch (Exception ex)
@@ -151,26 +155,31 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
 
     private async ValueTask<bool> StartsWithJsonContainer(string path, CancellationToken cancellationToken)
     {
-        using var reader = new StreamReader(_fileUtil.OpenRead(path, log: false));
-        var buffer = new char[128];
-        int count;
-        while ((count = await reader.ReadAsync(buffer.AsMemory(), cancellationToken)) != 0)
+        using var reader = new StreamReader(_fileUtil.OpenRead(path, log: false), bufferSize: 128);
+        char[] buffer = ArrayPool<char>.Shared.Rent(128);
+        try
         {
-            ReadOnlySpan<char> text = buffer.AsSpan(0, count).TrimStart();
-            if (!text.IsEmpty)
-                return text[0] is '{' or '[';
-        }
+            int count;
+            while ((count = await reader.ReadAsync(buffer.AsMemory(0, 128), cancellationToken)) != 0)
+            {
+                ReadOnlySpan<char> text = buffer.AsSpan(0, count).TrimStart();
+                if (!text.IsEmpty)
+                    return text[0] is '{' or '[';
+            }
 
-        return false;
+            return false;
+        }
+        finally
+        {
+            ArrayPool<char>.Shared.Return(buffer, clearArray: true);
+        }
     }
 
-    private async ValueTask BuildAndPush(string gitDirectory, CancellationToken cancellationToken)
+    private async ValueTask BuildAndPush(string gitDirectory, string srcDirectory, CancellationToken cancellationToken)
     {
-        string projFilePath = Path.Combine(gitDirectory, "src", Constants.Library, $"{Constants.Library}.csproj");
+        string projFilePath = Path.Combine(srcDirectory, Constants.Library + ".csproj");
 
-        await _dotnetUtil.Restore(projFilePath, cancellationToken: cancellationToken);
-
-        bool successful = await _dotnetUtil.Build(projFilePath, true, "Release", false, cancellationToken: cancellationToken);
+        bool successful = await _dotnetUtil.Build(projFilePath, true, "Release", restore: true, cancellationToken: cancellationToken);
 
         if (!successful)
         {
